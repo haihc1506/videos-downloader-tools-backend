@@ -1,4 +1,6 @@
 import { Router } from "express";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { ElevenLabsClient } from "@elevenlabs/elevenlabs-js";
 import { ModelSelectionError, resolveModel } from "../services/model-catalog.service.js";
 
@@ -18,6 +20,11 @@ router.get("/voices", async (req, res) => {
 });
 
 router.post("/convert", async (req, res) => {
+  const controller = new AbortController();
+  const cancel = () => {
+    if (!res.writableFinished) controller.abort();
+  };
+  res.once("close", cancel);
   try {
     const { text, voiceId, modelId } = req.body;
 
@@ -28,6 +35,7 @@ router.post("/convert", async (req, res) => {
     }
 
     const model = await resolveModel("tts", modelId);
+    if (res.destroyed) return;
     const audioStream = await elevenlabs.textToSpeech.convert(voiceId, {
       text,
       modelId: model,
@@ -37,26 +45,17 @@ router.post("/convert", async (req, res) => {
         style: 0.0,
         useSpeakerBoost: false,
       } : undefined,
-    });
+    }, { abortSignal: controller.signal });
 
-    // 2. Chuyển Stream thành Buffer bằng cách gom từng mảnh dữ liệu (chunk)
-    const chunks: Buffer[] = [];
-    for await (const chunk of audioStream as any) {
-      chunks.push(chunk);
-    }
-    const buffer = Buffer.concat(chunks);
-
-    // 3. Trả về Frontend
-    res.set({
-      "Content-Type": "audio/mpeg",
-      "Content-Length": buffer.length,
-    });
-
-    res.send(buffer);
+    res.type("audio/mpeg");
+    await pipeline(Readable.fromWeb(audioStream), res, { signal: controller.signal });
   } catch (error: any) {
+    if (res.destroyed || res.headersSent) return;
     if (error instanceof ModelSelectionError) return res.status(error.status).json({ error: error.message });
     console.error("TTS error:", error);
     res.status(500).json({ error: error.message || "Lỗi tạo voiceover" });
+  } finally {
+    res.off("close", cancel);
   }
 });
 

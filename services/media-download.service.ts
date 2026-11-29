@@ -200,9 +200,9 @@ export function sendMedia(value: unknown, filename: string, response: Response) 
   });
 }
 
-export function readMediaPage(source: URL, domains: readonly string[], headers: Record<string, string>) {
+export function readMediaPage(source: URL, domains: readonly string[], headers: Record<string, string>, signal?: AbortSignal) {
   const limit = 4 * 1024 * 1024;
-  return withDownload(requireMediaUrl(source.href, domains), { domains, headers, limit, timeout: 15_000 },
+  return withDownload(requireMediaUrl(source.href, domains), { domains, headers, limit, timeout: 15_000, signal },
     async (stream) => {
       const chunks: Buffer[] = [];
       let size = 0;

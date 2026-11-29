@@ -1,7 +1,8 @@
 import axios, { type AxiosInstance } from "axios";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rmdir, stat, unlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdtemp, rmdir, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -166,17 +167,21 @@ async function processJob(job: DubbingJob, source: URL, apiKey: string, release:
       maxBodyLength: audioLimit + 4096,
       signal,
     });
-    const form = new FormData();
-    form.set("file", new Blob([await readFile(speech)], { type: "audio/mpeg" }), "source.mp3");
-    form.set("target_language", job.targetLanguage);
-    form.set("model_id", job.modelId);
+    const audio = createReadStream(speech, { signal });
     let projectId: string;
     try {
+      const form = axios.toFormData({
+        file: audio,
+        target_language: job.targetLanguage,
+        model_id: job.modelId,
+      });
       const { data } = await provider.post("", form);
       if (typeof data.project_id !== "string" || !data.project_id) throw new Error("Invalid project ID");
       projectId = data.project_id;
     } catch (error) {
       throw providerError(error, "Không thể tạo yêu cầu lồng tiếng trên ElevenLabs.");
+    } finally {
+      audio.destroy();
     }
 
     const dubbedAudio = await waitForDub(provider, `/${encodeURIComponent(projectId)}`, signal);

@@ -1,19 +1,20 @@
 import archiver from "archiver";
-import { downloadMediaFile, MediaDownloadError, parseMediaUrl, reserveMediaJob } from "../services/media-download.service.js";
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import ffmpegStatic from "ffmpeg-static";
 import ffmpeg from "fluent-ffmpeg";
-import fs from "fs";
-import os from "os";
-import path from "path";
-import { v4 as uuidv4 } from "uuid";
+import { createWriteStream } from "node:fs";
+import { readdir, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { pipeline } from "node:stream/promises";
+import { downloadMediaFile, MediaDownloadError, parseMediaUrl, reserveMediaJob } from "../services/media-download.service.js";
+import { createMediaWorkspace, removeMediaWorkspace } from "../services/media-workspace.service.js";
+
+import { cancelEditDownload, downloadEditResult, publishEditDownload, reserveEditDownload } from "../services/edit-download.service.js";
 
 const router = Router();
+const workspacePrefix = "video-edit-";
 
-// SỬA THÀNH THẾ NÀY:
-if (ffmpegStatic) {
-  ffmpeg.setFfmpegPath(ffmpegStatic as unknown as string);
-}
+if (typeof ffmpegStatic === "string") ffmpeg.setFfmpegPath(ffmpegStatic);
 
 function mp4Input(file: string) {
   return ffmpeg(file, { cwd: path.dirname(file), timeout: 300 })
@@ -21,328 +22,212 @@ function mp4Input(file: string) {
     .inputOptions("-protocol_whitelist file");
 }
 
-router.post("/custom-watermark", async (req, res) => {
-  const { url, type, text, image, filename } = req.body;
-  const source = parseMediaUrl(url);
-  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
+async function runFfmpeg(command: ffmpeg.FfmpegCommand, res: Response) {
+  if (res.destroyed) return;
+  const stop = () => command.kill("SIGKILL");
+  const started = () => {
+    if (res.destroyed) stop();
+  };
+  res.once("close", stop);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      command.once("start", started).once("end", resolve).once("error", reject).run();
+    });
+  } finally {
+    res.off("close", stop);
+  }
+}
 
-  const jobId = uuidv4();
-  const tmpDir = os.tmpdir();
-  const inputVideo = path.join(tmpDir, `${jobId}_input.mp4`);
-  const outputVideo = path.join(tmpDir, `${jobId}_output.mp4`);
-  const watermarkImgPath = path.join(tmpDir, `${jobId}_watermark.png`);
-  const watermarkTextPath = path.join(tmpDir, `${jobId}_watermark.txt`);
+function sendFile(res: Response, file: string, filename: string) {
+  if (res.destroyed) return;
+  return new Promise<void>((resolve, reject) => {
+    res.download(file, filename, (error) => error ? reject(error) : resolve());
+  });
+}
+
+type EditOutput = { filename: string } & ({ file: string } | { segments: string[] });
+
+async function streamArchive(res: Response, directory: string, segments: string[], file?: string) {
+  const controller = new AbortController();
+  const cancel = () => { if (!res.writableFinished) controller.abort(); };
+  res.once("close", cancel);
+  if (res.destroyed) cancel();
+  const archive = archiver("zip", { store: true });
+  archive.on("warning", (error) => archive.destroy(error));
+  const destination = file ? createWriteStream(file, { flags: "wx" }) : res;
+  const delivery = pipeline(archive, destination, { signal: controller.signal });
+  try {
+    for (const segment of segments) archive.file(path.join(directory, segment), { name: segment });
+    void archive.finalize().catch((error) => archive.destroy(error));
+    await delivery;
+  } finally {
+    res.off("close", cancel);
+    archive.abort();
+  }
+}
+
+async function editVideo(
+  req: Request,
+  value: unknown,
+  res: Response,
+  operation: (input: string, directory: string, id: string) => Promise<EditOutput | undefined>,
+  errorMessage: string,
+) {
+  const source = parseMediaUrl(value);
+  if (!source) {
+    res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
+    return;
+  }
 
   let release: (() => void) | undefined;
+  let directory: string | undefined;
+  let downloadId: string | undefined;
   try {
     release = reserveMediaJob();
-    await downloadMediaFile(source.href, inputVideo, { response: res });
+    if (req.query.delivery === "link") downloadId = reserveEditDownload();
+    directory = await createMediaWorkspace(workspacePrefix);
+    const input = path.join(directory, "input.mp4");
+    await downloadMediaFile(source.href, input, { response: res });
+    if (res.destroyed) return;
+    const output = await operation(input, directory, path.basename(directory).slice(workspacePrefix.length));
+    if (res.destroyed || !output) return;
 
-    // 2. Apply watermark
-    await new Promise((resolve, reject) => {
-      let command = mp4Input(inputVideo);
-
-      if (type === "text" && text) {
-        fs.writeFileSync(watermarkTextPath, text);
-        command = command.videoFilters(
-          `drawtext=textfile=${path.basename(watermarkTextPath)}:expansion=none:x=(w-text_w)/2:y=h-text_h-20:fontsize=24:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=5`,
-        );
-      } else if (type === "image" && image) {
-        const base64Data = image.replace(/^data:image\/\w+;base64,/, "");
-        fs.writeFileSync(watermarkImgPath, base64Data, "base64");
-
-        command = command.input(watermarkImgPath).inputFormat("image2pipe").inputOptions("-protocol_whitelist file").complexFilter([
-          {
-            filter: "scale",
-            options: "100:-1",
-            inputs: "[1:v]",
-            outputs: "wm",
-          },
-          {
-            filter: "overlay",
-            options: "W-w-10:H-h-10",
-            inputs: ["[0:v]", "wm"],
-          },
-        ]);
+    if (!downloadId) {
+      if ("file" in output) await sendFile(res, output.file, output.filename);
+      else {
+        res.attachment(output.filename);
+        await streamArchive(res, directory, output.segments);
       }
+      return;
+    }
 
-      command
-        .output(outputVideo)
-        .on("error", (err) => {
-          console.error("FFmpeg error:", err);
-          reject(err);
-        })
-        .on("end", () => resolve(null))
-        .run();
-    });
+    const file = "file" in output ? output.file : path.join(directory, "output.zip");
+    if ("segments" in output) await streamArchive(res, directory, output.segments, file);
+    const filenames = await readdir(directory);
+    await Promise.all(filenames.filter((name) => name !== path.basename(file))
+      .map((name) => unlink(path.join(path.dirname(file), name))));
+    if (res.destroyed) return;
 
-    res.download(outputVideo, filename || `watermarked_${jobId}.mp4`);
+    publishEditDownload(downloadId, directory, file, output.filename);
+    const id = downloadId;
+    downloadId = undefined;
+    directory = undefined;
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ downloadId: id });
   } catch (error) {
     if (res.destroyed) return;
-    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
-    console.error("Custom watermark error:", error);
-    if (!res.headersSent) {
-      res.status(500).send((error instanceof Error ? error.message : undefined) || "Failed to apply watermark");
+    if (res.headersSent) {
+      res.destroy();
+    } else if (error instanceof MediaDownloadError) {
+      res.status(error.status).send(error.message);
+    } else {
+      console.error(errorMessage, error);
+      res.status(500).send(errorMessage);
     }
   } finally {
+    if (downloadId) cancelEditDownload(downloadId);
+    if (directory) await removeMediaWorkspace(directory);
     release?.();
-    setTimeout(() => {
-      [inputVideo, outputVideo, watermarkImgPath, watermarkTextPath].forEach((f) => {
-        if (fs.existsSync(f)) fs.unlinkSync(f);
-      });
-    }, 5000);
   }
+}
+
+router.post("/custom-watermark", async (req, res) => {
+  const { url, type, text, image, filename } = req.body;
+  await editVideo(req, url, res, async (input, directory, id) => {
+    const output = path.join(directory, "output.mp4");
+    const command = mp4Input(input);
+    if (type === "text" && text) {
+      await writeFile(path.join(directory, "watermark.txt"), text);
+      command.videoFilters(
+        "drawtext=textfile=watermark.txt:expansion=none:x=(w-text_w)/2:y=h-text_h-20:fontsize=24:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=5",
+      );
+    } else if (type === "image" && image) {
+      const watermark = path.join(directory, "watermark.png");
+      await writeFile(watermark, image.replace(/^data:image\/\w+;base64,/, ""), "base64");
+      command.input(watermark).inputFormat("image2pipe").inputOptions("-protocol_whitelist file").complexFilter([
+        { filter: "scale", options: "100:-1", inputs: "[1:v]", outputs: "wm" },
+        { filter: "overlay", options: "W-w-10:H-h-10", inputs: ["[0:v]", "wm"] },
+      ]);
+    }
+    await runFfmpeg(command.output(output), res);
+    return { file: output, filename: (typeof filename === "string" && filename) || `watermarked_${id}.mp4` };
+  }, "Failed to apply watermark");
 });
 
-// Auto-cut video endpoint
 router.get("/auto-cut", async (req, res) => {
   const { url, threshold = "0.3" } = req.query;
-  const source = parseMediaUrl(url);
-  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
   const sceneThreshold = typeof threshold === "string" && threshold.trim() ? Number(threshold) : NaN;
   if (!Number.isFinite(sceneThreshold) || sceneThreshold < 0 || sceneThreshold > 1) {
     return res.status(400).send("Ngưỡng phát hiện cảnh phải nằm trong khoảng 0 đến 1.");
   }
 
-  const jobId = uuidv4();
-  const tmpDir = os.tmpdir();
-  const inputPath = path.join(tmpDir, `${jobId}_input.mp4`);
-  const outputPattern = path.join(tmpDir, `${jobId}_out_%03d.mp4`);
-
-  let release: (() => void) | undefined;
-  try {
-    release = reserveMediaJob();
-    await downloadMediaFile(source.href, inputPath, { response: res });
-
+  await editVideo(req, url, res, async (input, directory, id) => {
     const timestamps: number[] = [];
-    await new Promise((resolve, reject) => {
-      mp4Input(inputPath)
-        .outputOptions([
-          "-filter:v",
-          `select='gt(scene,${sceneThreshold})',showinfo`,
-          "-f",
-          "null",
-        ])
-        .on("stderr", (stderrLine) => {
-          const match = stderrLine.match(/pts_time:([0-9\.]+)/);
-          if (match) {
-            const time = parseFloat(match[1]);
-            if (time > 0.5) timestamps.push(time);
-          }
-        })
-        .on("error", reject)
-        .on("end", resolve)
-        .output("-")
-        .run();
-    });
-
-    const times = timestamps.join(",");
-    await new Promise((resolve, reject) => {
-      let command = mp4Input(inputPath);
-      if (times.length > 0) {
-        command = command.outputOptions([
-          "-f",
-          "segment",
-          "-segment_times",
-          times,
-          "-reset_timestamps",
-          "1",
-          "-c",
-          "copy",
-        ]);
-      } else {
-        command = command.outputOptions(["-c", "copy"]);
-      }
-      command
-        .output(outputPattern)
-        .on("error", reject)
-        .on("end", resolve)
-        .run();
-    });
-
-    res.setHeader("Content-Type", "application/zip");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="auto_cut_${jobId}.zip"`,
-    );
-
-    const archive = archiver("zip", { zlib: { level: 9 } });
-    archive.pipe(res);
-
-    const files = fs
-      .readdirSync(tmpDir)
-      .filter((f) => f.startsWith(`${jobId}_out_`) && f.endsWith(".mp4"));
-    for (const file of files) {
-      archive.file(path.join(tmpDir, file), {
-        name: file.replace(`${jobId}_`, ""),
+    const detect = mp4Input(input)
+      .outputOptions(["-filter:v", `select='gt(scene,${sceneThreshold})',showinfo`, "-f", "null"])
+      .on("stderr", (line) => {
+        const match = line.match(/pts_time:([0-9.]+)/);
+        if (match && Number(match[1]) > 0.5) timestamps.push(Number(match[1]));
       });
-    }
-
-    await archive.finalize();
-  } catch (error) {
+    await runFfmpeg(detect.output("-"), res);
     if (res.destroyed) return;
-    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
-    console.error("Auto-cut error:", error);
-    if (!res.headersSent) res.status(500).send("Failed to process video");
-  } finally {
-    release?.();
-    setTimeout(() => {
-      try {
-        // Quét và xóa toàn bộ file rác (input, các mảnh video cut) chứa jobId
-        const tmpFiles = fs.readdirSync(tmpDir).filter((f) => f.includes(jobId));
-        for (const file of tmpFiles) {
-          const filePath = path.join(tmpDir, file);
-          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-        }
-      } catch (cleanupError) {
-        console.error("Lỗi khi dọn dẹp thư mục auto-cut:", cleanupError);
-      }
-    }, 5000);
-  }
+
+    const command = mp4Input(input).outputOptions(["-c", "copy"]);
+    if (timestamps.length) {
+      command.outputOptions(["-f", "segment", "-segment_times", timestamps.join(","), "-reset_timestamps", "1"]);
+    }
+    const output = path.join(directory, timestamps.length ? "out_%03d.mp4" : "out_000.mp4");
+    await runFfmpeg(command.output(output), res);
+    if (res.destroyed) return;
+
+    const files = (await readdir(directory)).filter((file) => /^out_\d+\.mp4$/.test(file)).sort();
+    if (!files.length) throw new Error("No video segments were produced.");
+    return { segments: files, filename: `auto_cut_${id}.zip` };
+  }, "Failed to process video");
 });
 
-// Trim video endpoint
 router.get("/trim", async (req, res) => {
   const { url, start, end } = req.query;
-  const source = parseMediaUrl(url);
-  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
-
-  const jobId = uuidv4();
-  const tmpDir = os.tmpdir();
-  const inputPath = path.join(tmpDir, `${jobId}_input.mp4`);
-  const outputPath = path.join(tmpDir, `${jobId}_output.mp4`);
-
-  let release: (() => void) | undefined;
-  try {
-    release = reserveMediaJob();
-    await downloadMediaFile(source.href, inputPath, { response: res });
-
-    // 2. Cắt video bằng FFMPEG
-    await new Promise((resolve, reject) => {
-      let command = mp4Input(inputPath);
-      if (start) command = command.setStartTime(parseFloat(start as string));
-      if (end && start)
-        command = command.setDuration(
-          parseFloat(end as string) - parseFloat(start as string),
-        );
-
-      command
-        .outputOptions(["-c", "copy"])
-        .output(outputPath)
-        .on("error", reject)
-        .on("end", resolve)
-        .run();
-    });
-
-    // 3. Gửi file cho người dùng
-    res.download(outputPath, `trimmed_${jobId}.mp4`);
-  } catch (error) {
-    if (res.destroyed) return;
-    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
-    console.error("Trim error:", error);
-    if (!res.headersSent) res.status(500).send("Failed to trim video");
-  } finally {
-    release?.();
-    // DỌN DẸP: Luôn chạy phần này để xóa file rác
-    setTimeout(() => {
-      // Dùng setTimeout 1 chút để đảm bảo res.download đã bắt đầu đọc file
-      if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-      if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
-    }, 5000);
-  }
+  await editVideo(req, url, res, async (input, directory, id) => {
+    const output = path.join(directory, "output.mp4");
+    const command = mp4Input(input).outputOptions(["-c", "copy"]);
+    if (start) command.setStartTime(parseFloat(start as string));
+    if (end && start) command.setDuration(parseFloat(end as string) - parseFloat(start as string));
+    await runFfmpeg(command.output(output), res);
+    return { file: output, filename: req.query.delivery === "link" ? "trimmed_video.mp4" : `trimmed_${id}.mp4` };
+  }, "Failed to trim video");
 });
 
-// Extract audio endpoint
 router.get("/extract-audio", async (req, res) => {
-  const { url } = req.query;
-  const source = parseMediaUrl(url);
-  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
-
-  const jobId = uuidv4();
-  const tmpDir = os.tmpdir();
-  const inputPath = path.join(tmpDir, `${jobId}_input.mp4`);
-  const outputPath = path.join(tmpDir, `${jobId}_audio.mp3`);
-
-  let release: (() => void) | undefined;
-  try {
-    release = reserveMediaJob();
-    await downloadMediaFile(source.href, inputPath, { response: res });
-
-    await new Promise((resolve, reject) => {
-      mp4Input(inputPath)
-        .noVideo()
-        .audioCodec("libmp3lame")
-        .output(outputPath)
-        .on("error", reject)
-        .on("end", () => resolve(null))
-        .run();
-    });
-
-    // Thay vì truyền callback xóa file, ta chỉ gọi download
-    res.download(outputPath, `audio_${jobId}.mp3`);
-  } catch (error) {
-    if (res.destroyed) return;
-    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
-    console.error("Extract audio error:", error);
-    if (!res.headersSent) res.status(500).send("Failed to extract audio");
-  } finally {
-    release?.();
-    // Luôn dọn dẹp ở đây, chờ 5 giây để res.download có thời gian đọc file
-    setTimeout(() => {
-      if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-      if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
-    }, 5000);
-  }
+  await editVideo(req, req.query.url, res, async (input, directory, id) => {
+    const output = path.join(directory, "audio.mp3");
+    await runFfmpeg(mp4Input(input).noVideo().audioCodec("libmp3lame").output(output), res);
+    return { file: output, filename: req.query.delivery === "link" ? "extracted_audio.mp3" : `audio_${id}.mp3` };
+  }, "Failed to extract audio");
 });
 
-// Burn subtitles endpoint
-router.get("/burn-subtitles", async (req, res) => {
-  const { url, ass } = req.query;
-  const source = parseMediaUrl(url);
-  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
-  if (!ass || typeof ass !== "string")
-    return res.status(400).send("ASS content is required");
-
-  const jobId = uuidv4();
-  const tmpDir = os.tmpdir();
-  const inputVideo = path.join(tmpDir, `${jobId}_input.mp4`);
-  const subtitleFile = path.join(tmpDir, `${jobId}_subs.ass`);
-  const outputVideo = path.join(tmpDir, `${jobId}_output.mp4`);
-
-  let release: (() => void) | undefined;
-  try {
-    release = reserveMediaJob();
-    await downloadMediaFile(source.href, inputVideo, { response: res });
-
-    // 2. Write ASS file
-    fs.writeFileSync(subtitleFile, ass);
-
-    // 3. Burn subtitles into video
-    await new Promise((resolve, reject) => {
-      mp4Input(inputVideo)
-        .outputOptions(["-vf", `ass=${path.basename(subtitleFile)}`, "-c:a", "copy"])
-        .output(outputVideo)
-        .on("error", reject)
-        .on("end", () => resolve(null))
-        .run();
-    });
-
-    res.download(outputVideo, `subtitled_${jobId}.mp4`);
-  } catch (error) {
-    if (res.destroyed) return;
-    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
-    console.error("Burn subtitles error:", error);
-    if (!res.headersSent) {
-      res.status(500).send((error instanceof Error ? error.message : undefined) || "Failed to burn subtitles");
-    }
-  } finally {
-    release?.();
-    setTimeout(() => {
-      [inputVideo, subtitleFile, outputVideo].forEach((f) => {
-        if (fs.existsSync(f)) fs.unlinkSync(f);
-      });
-    }, 5000);
+async function burnSubtitles(req: Request, res: Response) {
+  const { url, ass, filename } = (req.method === "POST" ? req.body : req.query) ?? {};
+  if (typeof ass !== "string" || !ass.trim()) {
+    res.status(400).send("ASS content is required");
+    return;
   }
-});
+  if (Buffer.byteLength(ass, "utf8") > 1024 * 1024) {
+    res.status(413).send("Nội dung phụ đề vượt quá 1 MiB.");
+    return;
+  }
+
+  await editVideo(req, url, res, async (input, directory, id) => {
+    const output = path.join(directory, "output.mp4");
+    await writeFile(path.join(directory, "subtitles.ass"), ass);
+    const command = mp4Input(input).outputOptions(["-vf", "ass=subtitles.ass", "-c:a", "copy"]);
+    await runFfmpeg(command.output(output), res);
+    return { file: output, filename: (typeof filename === "string" && filename) || `subtitled_${id}.mp4` };
+  }, "Failed to burn subtitles");
+}
+
+router.get("/downloads/:id", downloadEditResult);
+router.post("/burn-subtitles", burnSubtitles);
+router.get("/burn-subtitles", burnSubtitles);
 
 export default router;

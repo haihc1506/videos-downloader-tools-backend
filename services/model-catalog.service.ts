@@ -15,7 +15,7 @@ interface ModelCatalog {
 }
 
 const defaultModels = {
-  gemini: "gemini-2.5-flash",
+  gemini: "gemini-3.5-flash-lite",
   tts: "eleven_flash_v2_5",
   dubbing: "dubbing_v2",
 };
@@ -28,7 +28,7 @@ const dubbingModels = [
 // models.list reports generation methods but does not identify video input or text output.
 const geminiVideoModels = /^gemini-(?:(?:2\.[05]|3(?:\.\d+)?)-(?:flash(?:-lite)?|pro)(?:(?:-preview|-exp)(?:-[\d-]+)?|-\d{3})?|4-(?:carbon|neon|hydrogen|argon)|(?:flash(?:-lite)?|pro)-latest)$/;
 const preferredGeminiModels = [
-  defaultModels.gemini, "gemini-3.5-flash-lite", "gemini-4-hydrogen",
+  defaultModels.gemini, "gemini-3.8-flash", "gemini-4-hydrogen",
   "gemini-3.1-flash-lite", "gemini-flash-latest",
 ];
 

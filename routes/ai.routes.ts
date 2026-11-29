@@ -1,79 +1,11 @@
-import { Router } from "express";
-import { GoogleGenAI, type File as GeminiFile } from "@google/genai";
-import { downloadMediaFile, MediaDownloadError, parseMediaUrl, reserveMediaJob } from "../services/media-download.service.js";
-import { unlink } from "node:fs/promises";
-import { setTimeout as delay } from "node:timers/promises";
-import path from "path";
-import os from "os";
-import { v4 as uuidv4 } from "uuid";
-import { ModelSelectionError, resolveModel } from "../services/model-catalog.service.js";
+import { Router, type Request, type Response } from "express";
+import { generateVideoText } from "../services/gemini-video.service.js";
+import { MediaDownloadError, parseMediaUrl } from "../services/media-download.service.js";
+import { ModelSelectionError } from "../services/model-catalog.service.js";
 
 const router = Router();
 
-async function cleanupVideo(file: string, ai: GoogleGenAI, uploaded?: GeminiFile) {
-  await unlink(file).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") console.error("AI local file cleanup failed:", error.code);
-  });
-  if (uploaded?.name) {
-    await ai.files.delete({
-      name: uploaded.name,
-      config: { abortSignal: AbortSignal.timeout(15_000) },
-    }).catch(() => console.error("AI uploaded file cleanup failed"));
-  }
-}
-
-// Lưu ý quan trọng: Vì ở server.ts ta sẽ khai báo tiền tố "/api/ai" cho route này,
-// nên ở đây ta chỉ cần viết đường dẫn phần đuôi.
-// Thay vì "/api/ai/rewrite-voiceover", ta chỉ cần "/rewrite-voiceover"
-
-// rewrite voiceover route
-router.post("/rewrite-voiceover", async (req, res) => {
-  const { videoUrl, modelId } = req.body;
-  const source = parseMediaUrl(videoUrl);
-  if (!source) return res.status(400).json({ error: "Địa chỉ nguồn media không được hỗ trợ." });
-  if (!process.env.GEMINI_API_KEY)
-    return res.status(500).json({ error: "No Gemini Key" });
-
-  const jobId = uuidv4();
-  const tmpVideoPath = path.join(os.tmpdir(), `${jobId}_analyze.mp4`); // Đường dẫn tạm để lưu video tải về trước khi upload lên Gemini
-  let uploadedFile: GeminiFile | undefined;
-
-  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  const signal = AbortSignal.timeout(5 * 60_000);
-  let release: (() => void) | undefined;
-  try {
-    release = reserveMediaJob();
-    const model = await resolveModel("gemini", modelId);
-    await downloadMediaFile(source.href, tmpVideoPath, { response: res, signal });
-
-    // 3. Upload file lên hệ thống của Gemini
-    uploadedFile = await ai.files.upload({
-      file: tmpVideoPath,
-      config: {
-        abortSignal: signal,
-        mimeType: "video/mp4",
-        displayName: "Video to Analyze",
-      }
-    });
-    console.log("Đã upload lên Gemini. Đang chờ xử lý file...");
-
-    // THÊM MỚI: Vòng lặp chờ file chuyển sang trạng thái ACTIVE
-    const { name, uri, mimeType } = uploadedFile;
-    if (!name || !uri || !mimeType) throw new Error("Gemini did not return a usable file.");
-    let fileState = uploadedFile.state;
-    while (fileState === "PROCESSING") {
-      await delay(2_000, undefined, { signal });
-      const fileInfo = await ai.files.get({ name, config: { abortSignal: signal } });
-      fileState = fileInfo.state;
-      console.log(`Trạng thái file: ${fileState}`);
-    }
-
-    if (fileState === "FAILED") {
-      throw new Error("Hệ thống Gemini báo lỗi khi xử lý video này (FAILED).");
-    }
-
-    // 4. Gọi Gemini phân tích
-    const prompt = `Bạn là một chuyên gia biên kịch và lồng tiếng. Hãy xem video này và thực hiện các bước sau:
+const scriptPrompt = `Bạn là một chuyên gia biên kịch và lồng tiếng. Hãy xem video này và thực hiện các bước sau:
                         1. Phân tích nội dung hình ảnh và âm thanh gốc của video.
                         2. Viết lại kịch bản lời thoại (voice over) bằng tiếng Việt.
                         3. Yêu cầu quan trọng: Lời thoại mới phải bám sát nội dung video, hấp dẫn, tự nhiên và đặc biệt là phải có độ dài (số chữ/tốc độ nói) phù hợp hoàn hảo với thời lượng của video để khi lồng tiếng không bị quá nhanh hay quá chậm.
@@ -81,79 +13,7 @@ router.post("/rewrite-voiceover", async (req, res) => {
 
                         Chỉ trả về nội dung kịch bản bằng tiếng Việt.`;
 
-    const aiResponse = await ai.models.generateContent({
-      model,
-      config: { abortSignal: signal },
-      contents: [
-        {
-          fileData: {
-            fileUri: uri,
-            mimeType,
-          },
-        },
-        prompt,
-      ],
-    });
-
-    // 5. Trả kết quả về Frontend
-    res.json({ script: aiResponse.text || "" });
-  } catch (error: any) {
-    if (res.destroyed) return;
-    if (error instanceof MediaDownloadError) return res.status(error.status).json({ error: error.message });
-    if (signal.aborted) return res.status(504).json({ error: "Đã hết thời gian xử lý video." });
-    if (error instanceof ModelSelectionError) return res.status(error.status).json({ error: error.message });
-    console.error("AI Rewrite error:", error);
-    res.status(500).json({ error: "Lỗi phân tích video từ AI" });
-  } finally {
-    release?.();
-    await cleanupVideo(tmpVideoPath, ai, uploadedFile);
-  }
-});
-
-// Subtitle generation route
-router.post("/generate-subtitle", async (req, res) => {
-  const { videoUrl, modelId } = req.body;
-  const source = parseMediaUrl(videoUrl);
-  if (!source) return res.status(400).json({ error: "Địa chỉ nguồn media không được hỗ trợ." });
-  if (!process.env.GEMINI_API_KEY)
-    return res.status(500).json({ error: "Chưa cấu hình Gemini API Key" });
-
-  const jobId = uuidv4();
-  const tmpVideoPath = path.join(os.tmpdir(), `${jobId}_sub_input.mp4`);
-  let uploadedFile: GeminiFile | undefined;
-
-  const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  const signal = AbortSignal.timeout(5 * 60_000);
-  let release: (() => void) | undefined;
-  try {
-    release = reserveMediaJob();
-    const model = await resolveModel("gemini", modelId);
-    await downloadMediaFile(source.href, tmpVideoPath, { response: res, signal });
-
-    uploadedFile = await ai.files.upload({
-      file: tmpVideoPath,
-      config: {
-        abortSignal: signal,
-        mimeType: "video/mp4",
-        displayName: `Sub_Process_${jobId}`,
-      },
-    });
-
-    // 3. Vòng lặp chờ file ACTIVE (Bắt buộc đối với video)
-    const { name, uri, mimeType } = uploadedFile;
-    if (!name || !uri || !mimeType) throw new Error("Gemini did not return a usable file.");
-    let fileState = uploadedFile.state;
-    while (fileState === "PROCESSING") {
-      await delay(2_000, undefined, { signal });
-      const fileInfo = await ai.files.get({ name, config: { abortSignal: signal } });
-      fileState = fileInfo.state;
-      console.log(`[Subtitle] Trạng thái file: ${fileState}`);
-    }
-
-    if (fileState === "FAILED")
-      throw new Error("Gemini không thể xử lý video này.");
-    // 4. Gọi Gemini tạo phụ đề ASS (Giữ nguyên prompt chuyên sâu của bạn)
-    const prompt = `Bạn là một chuyên gia làm phụ đề video. Hãy nghe âm thanh/xem video đầu vào và tạo tệp phụ đề định dạng ASS (Advanced SubStation Alpha) với các yêu cầu sau:
+const subtitlePrompt = String.raw`Bạn là một chuyên gia làm phụ đề video. Hãy nghe âm thanh/xem video đầu vào và tạo tệp phụ đề định dạng ASS (Advanced SubStation Alpha) với các yêu cầu sau:
 
                         1. Ngôn ngữ & Nội dung: Nếu ngôn ngữ gốc là tiếng Việt, hãy chép lời chính xác. Nếu là ngôn ngữ khác, hãy dịch sát nghĩa sang tiếng Việt. Chia nhỏ phụ đề một cách tự nhiên theo ngữ điệu (tối đa khoảng 10 từ mỗi dòng).
 
@@ -182,38 +42,38 @@ router.post("/generate-subtitle", async (req, res) => {
 
                         8. Định dạng xuất ra: CHỈ xuất ra văn bản định dạng ASS thô. Tuyệt đối KHÔNG bọc trong khối mã (code block như ass), không dùng Markdown, không có lời chào hay giải thích thừa.`;
 
-    const aiResponse = await ai.models.generateContent({
-      model,
-      config: { abortSignal: signal },
-      contents: [
-        {
-          fileData: {
-            fileUri: uri,
-            mimeType,
-          },
-        },
-        { text: prompt },
-      ],
-    });
+async function analyzeVideo(req: Request, res: Response, kind: "script" | "subtitle") {
+  const { videoUrl, modelId, mediaSessionId } = req.body ?? {};
+  const source = parseMediaUrl(videoUrl);
+  if (!source) return res.status(400).json({ error: "Địa chỉ nguồn media không được hỗ trợ." });
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return res.status(500).json({ error: "Chưa cấu hình Gemini API Key" });
 
-    let srtText = aiResponse.text || "";
-    srtText = srtText
-      .replace(/^```srt\n/i, "")
-      .replace(/^```\n/i, "")
-      .replace(/\n```$/i, "")
-      .trim();
-
-    res.json({
-      srt: srtText || "1\n00:00:00,000 --> 00:00:02,000\n[No Speech Detected]",
-    });
-  } catch (error: any) {
+  try {
+    const prompt = kind === "script" ? scriptPrompt : subtitlePrompt;
+    const { text, mediaSessionId: sessionId } = await generateVideoText(apiKey, source, modelId, mediaSessionId, prompt, res);
     if (res.destroyed) return;
-    if (error instanceof MediaDownloadError) return res.status(error.status).json({ error: error.message });
-    if (signal.aborted) return res.status(504).json({ error: "Đã hết thời gian xử lý video." });
-    if (error instanceof ModelSelectionError) return res.status(error.status).json({ error: error.message });
-    console.error("AI Subtitle error:", error);
-    res.status(500).json({ error: "Lỗi tạo phụ đề từ AI" });
+    res.setHeader("Cache-Control", "no-store");
+    if (kind === "script") {
+      if (!text.trim()) return res.status(502).json({ error: "Gemini không trả về kịch bản." });
+      return res.json({ script: text, mediaSessionId: sessionId });
+    }
+
+    const ass = text.trim().replace(/^```(?:ass|srt)?[ \t]*\r?\n/i, "").replace(/\r?\n```$/, "").trim();
+    if (!ass) return res.status(502).json({ error: "Gemini không trả về nội dung phụ đề." });
+    return res.json({ srt: ass, mediaSessionId: sessionId });
+  } catch (error) {
+    if (res.destroyed) return;
+    if (error instanceof MediaDownloadError || error instanceof ModelSelectionError) {
+      return res.status(error.status).json({ error: error.message });
+    }
+    const message = kind === "script" ? "Lỗi phân tích video từ AI" : "Lỗi tạo phụ đề từ AI";
+    console.error(message, error instanceof Error ? error.name : typeof error);
+    return res.status(500).json({ error: message });
   }
-});
+}
+
+router.post("/rewrite-voiceover", (req, res) => analyzeVideo(req, res, "script"));
+router.post("/generate-subtitle", (req, res) => analyzeVideo(req, res, "subtitle"));
 
 export default router;

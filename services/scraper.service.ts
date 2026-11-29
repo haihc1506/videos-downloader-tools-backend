@@ -2,36 +2,55 @@
 import * as cheerio from "cheerio";
 import { hasDomain, MediaDownloadError, parseMediaUrl, probeXhsVideo, readMediaPage, xhsMediaDomains } from "./media-download.service.js";
 
-const xhsPageDomains = ["xiaohongshu.com", "xhslink.com"];
+import { lookupTikwm, lookupXiaohongshu } from "./provider-lookup.service.js";
+
+// Shared Xiaohongshu links can redirect to the international Rednote site.
+const xhsPageDomains = ["xiaohongshu.com", "xhslink.com", "rednote.com"];
 const postDomains = ["tiktok.com", "douyin.com", ...xhsPageDomains];
 
-export async function processUrl(
-  url: string,
+export function parsePostUrl(value: unknown) {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value.trim())) return;
+  const url = parseMediaUrl(value.trim(), postDomains);
+  if (url) url.hash = "";
+  return url;
+}
+
+export function postProvider(source: URL) {
+  return hasDomain(source, xhsPageDomains) ? "xiaohongshu" : "tikwm";
+}
+
+export async function processUrl(value: unknown, noWatermark: boolean, signal?: AbortSignal) {
+  const source = parsePostUrl(value);
+  if (!source) throw new MediaDownloadError(400, "Vui lòng nhập link Xiaohongshu, TikTok hoặc Douyin hợp lệ.");
+  const isTikTok = hasDomain(source, ["tiktok.com"]);
+  const isDouyin = hasDomain(source, ["douyin.com"]);
+  const limit = postProvider(source) === "tikwm" ? lookupTikwm : lookupXiaohongshu;
+  return limit(() => scrapePost(source, noWatermark, isTikTok, isDouyin, signal), signal);
+}
+
+async function scrapePost(
+  source: URL,
   noWatermark: boolean,
+  isTikTok: boolean,
+  isDouyin: boolean,
+  signal?: AbortSignal,
 ): Promise<{
   type: "image" | "video";
   title: string;
   desc: string;
   images?: string[];
   videoUrl?: string;
+  analysisVideoUrl?: string;
   watermarkWarning?: string;
   coverUrl?: string;
   author: string;
 }> {
-  
-    const source = parseMediaUrl(url, postDomains);
-    if (!source || !/^https?:\/\//i.test(url)) {
-      throw new MediaDownloadError(400, "Vui lòng nhập link Xiaohongshu, TikTok hoặc Douyin hợp lệ.");
-    }
-    const isTikTok = hasDomain(source, ["tiktok.com"]);
-    const isDouyin = hasDomain(source, ["douyin.com"]);
-
     // --- TIKTOK & DOUYIN LOGIC ---
     if (isTikTok || isDouyin) {
       try {
         const api = new URL("https://www.tikwm.com/api/");
         api.search = new URLSearchParams({ url: source.href, hd: "1" }).toString();
-        const data = JSON.parse(await readMediaPage(api, ["tikwm.com"], { Accept: "application/json" }));
+        const data = JSON.parse(await readMediaPage(api, ["tikwm.com"], { Accept: "application/json" }, signal));
         if (data.code === 0 && data.data) {
           const videoData = data.data;
 
@@ -95,7 +114,7 @@ export async function processUrl(
       Accept:
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
       "Accept-Language": "en-US,en;q=0.9",
-    });
+    }, signal);
 
     // 2. Extract window.__INITIAL_STATE__
     const $ = cheerio.load(html);
@@ -229,7 +248,7 @@ export async function processUrl(
       throw new Error("This post does not contain a video or images.");
     }
 
-    const { videoUrl, watermarkWarning } = await selectXiaohongshuVideo(noteData.video, noWatermark);
+    const { videoUrl, analysisVideoUrl, watermarkWarning } = await selectXiaohongshuVideo(noteData.video, noWatermark, signal);
 
     const coverUrl =
       noteData.imageList?.[0]?.urlDefault || noteData.imageList?.[0]?.url;
@@ -243,6 +262,7 @@ export async function processUrl(
       title: noteData.title || "Xiaohongshu Video",
       desc: noteData.desc || "",
       videoUrl: videoUrl,
+      analysisVideoUrl,
       watermarkWarning,
       coverUrl: coverUrl,
       author: noteData.user?.nickname || "Unknown",
@@ -314,7 +334,7 @@ async function isXhsVideoAvailable(url: string, signal: AbortSignal) {
   }
 }
 
-async function selectXiaohongshuVideo(video: XhsVideo | undefined, noWatermark: boolean) {
+async function selectXiaohongshuVideo(video: XhsVideo | undefined, noWatermark: boolean, parent?: AbortSignal) {
   const streams = video?.media?.stream ?? video?.stream;
   const webStreams = [streams?.h265, streams?.h264, streams?.av1]
     .flatMap((group) => Array.isArray(group) ? group : []).filter(Boolean);
@@ -334,10 +354,13 @@ async function selectXiaohongshuVideo(video: XhsVideo | undefined, noWatermark: 
       .filter((stream) => ["258", "301"].includes(String(stream.streamType)))
       .flatMap(xhsStreamUrls),
   ];
-  const signal = AbortSignal.timeout(6_500);
+  const timeout = AbortSignal.timeout(6_500);
+  const signal = parent ? AbortSignal.any([timeout, parent]) : timeout;
   for (const url of new Set(preferredUrls)) {
     if (signal.aborted) break;
-    if (url && await isXhsVideoAvailable(url, signal)) return { videoUrl: url };
+    if (url && await isXhsVideoAvailable(url, signal)) {
+      return { videoUrl: url, analysisVideoUrl: webUrl !== url ? webUrl : undefined };
+    }
   }
 
   return {
