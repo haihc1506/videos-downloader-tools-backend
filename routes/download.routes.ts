@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { processUrl } from "../services/scraper.service.js";
-import axios from "axios";
+import { MediaDownloadError, sendMedia } from "../services/media-download.service.js";
 
 const router = Router();
 
@@ -10,39 +10,11 @@ router.get("/proxy-download", async (req, res) => {
     return res.status(400).send("URL is required");
   }
 
-  let targetUrl = url;
-  if (targetUrl.startsWith("//")) {
-    targetUrl = "https:" + targetUrl;
-  } else if (targetUrl.startsWith("/")) {
-    targetUrl = "https://www.tikwm.com" + targetUrl;
-  }
-
   try {
-    const response = await axios({
-      method: "GET",
-      url: targetUrl,
-      responseType: "stream",
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Referer: "https://www.xiaohongshu.com/",
-      },
-    });
-
-    const safeFilename = encodeURIComponent(
-      (filename as string) || "video.mp4",
-    );
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename*=UTF-8''${safeFilename}`,
-    );
-    res.setHeader(
-      "Content-Type",
-      response.headers["content-type"] || "video/mp4",
-    );
-
-    response.data.pipe(res);
+    await sendMedia(url, typeof filename === "string" && filename ? filename : "video.mp4", res);
   } catch (error) {
+    if (res.destroyed || res.headersSent) return;
+    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
     console.error("Proxy download error:", error);
     res.status(500).send("Failed to download file");
   }
@@ -55,6 +27,7 @@ router.post("/", async (req, res) => {
     const result = await processUrl(url, !!noWatermark);
     return res.json(result);
   } catch (error: any) {
+    if (error instanceof MediaDownloadError) return res.status(error.status).json({ error: error.message });
     console.error("Download error:", error.message);
     res
       .status(500)

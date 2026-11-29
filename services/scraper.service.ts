@@ -1,6 +1,9 @@
 // backend/services/scraper.service.ts
-import axios from "axios";
 import * as cheerio from "cheerio";
+import { hasDomain, MediaDownloadError, parseMediaUrl, probeXhsVideo, readMediaPage, xhsMediaDomains } from "./media-download.service.js";
+
+const xhsPageDomains = ["xiaohongshu.com", "xhslink.com"];
+const postDomains = ["tiktok.com", "douyin.com", ...xhsPageDomains];
 
 export async function processUrl(
   url: string,
@@ -11,33 +14,24 @@ export async function processUrl(
   desc: string;
   images?: string[];
   videoUrl?: string;
+  watermarkWarning?: string;
   coverUrl?: string;
   author: string;
 }> {
   
-    const isTikTok = url.includes("tiktok.com");
-    const isDouyin = url.includes("douyin.com");
-    const isXHS =
-      url.includes("xiaohongshu.com") || url.includes("xhslink.com");
-
-    if (!isTikTok && !isXHS && !isDouyin) {
-      throw new Error(
-        "Vui lòng nhập link Xiaohongshu, TikTok hoặc Douyin hợp lệ.",
-      );
+    const source = parseMediaUrl(url, postDomains);
+    if (!source || !/^https?:\/\//i.test(url)) {
+      throw new MediaDownloadError(400, "Vui lòng nhập link Xiaohongshu, TikTok hoặc Douyin hợp lệ.");
     }
+    const isTikTok = hasDomain(source, ["tiktok.com"]);
+    const isDouyin = hasDomain(source, ["douyin.com"]);
 
     // --- TIKTOK & DOUYIN LOGIC ---
     if (isTikTok || isDouyin) {
       try {
-        const tikwmRes = await axios.get("https://www.tikwm.com/api/", {
-          params: {
-            url: url,
-            hd: 1,
-          },
-          timeout: 10000,
-        });
-
-        const data = tikwmRes.data;
+        const api = new URL("https://www.tikwm.com/api/");
+        api.search = new URLSearchParams({ url: source.href, hd: "1" }).toString();
+        const data = JSON.parse(await readMediaPage(api, ["tikwm.com"], { Accept: "application/json" }));
         if (data.code === 0 && data.data) {
           const videoData = data.data;
 
@@ -62,16 +56,15 @@ export async function processUrl(
             videoUrl = videoData.wmplay || videoData.play;
           }
 
-          if (!videoUrl.startsWith("http")) {
-            videoUrl = "https://www.tikwm.com" + videoUrl;
-          }
+          const media = parseMediaUrl(videoUrl);
+          if (!media) throw new Error("Không thể lấy dữ liệu video từ nguồn media.");
 
           return {
             type: "video",
             title:
               videoData.title || (isTikTok ? "TikTok Video" : "Douyin Video"),
             desc: videoData.title || "",
-            videoUrl: videoUrl,
+            videoUrl: media.href,
             coverUrl: videoData.cover,
             author: videoData.author?.nickname || "Unknown",
           };
@@ -82,6 +75,7 @@ export async function processUrl(
           );
         }
       } catch (err: any) {
+        if (err instanceof MediaDownloadError) throw err;
         console.error("TikTok/Douyin fetch error:", err.message);
         throw new Error(
           err.message.includes("Không thể lấy dữ liệu")
@@ -92,25 +86,16 @@ export async function processUrl(
     }
 
     // --- XIAOHONGSHU LOGIC ---
-    let xhsUrl = url;
-    if (xhsUrl.includes("/discovery/item/")) {
-      xhsUrl = xhsUrl.replace("/discovery/item/", "/explore/");
-    }
+    source.pathname = source.pathname.replace(/^\/discovery\/item\//, "/explore/");
 
     // 1. Fetch the initial URL to handle redirects (e.g., xhslink.com)
-    const initialResponse = await axios.get(xhsUrl, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0.3 Mobile/15E148 Safari/604.1",
-        Accept:
-          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-      },
-      maxRedirects: 5,
+    const html = await readMediaPage(source, xhsPageDomains, {
+      "User-Agent":
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 14_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/14.0.3 Mobile/15E148 Safari/604.1",
+      Accept:
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
     });
-
-    const finalUrl = initialResponse.request.res.responseUrl || url;
-    const html = initialResponse.data;
 
     // 2. Extract window.__INITIAL_STATE__
     const $ = cheerio.load(html);
@@ -244,15 +229,7 @@ export async function processUrl(
       throw new Error("This post does not contain a video or images.");
     }
 
-    const h265 = noteData.video?.media?.stream?.h265;
-    const h264 = noteData.video?.media?.stream?.h264;
-
-    let videoUrl = "";
-    if (h265 && h265.length > 0) {
-      videoUrl = h265[0].masterUrl;
-    } else if (h264 && h264.length > 0) {
-      videoUrl = h264[0].masterUrl;
-    }
+    const { videoUrl, watermarkWarning } = await selectXiaohongshuVideo(noteData.video, noWatermark);
 
     const coverUrl =
       noteData.imageList?.[0]?.urlDefault || noteData.imageList?.[0]?.url;
@@ -266,7 +243,107 @@ export async function processUrl(
       title: noteData.title || "Xiaohongshu Video",
       desc: noteData.desc || "",
       videoUrl: videoUrl,
+      watermarkWarning,
       coverUrl: coverUrl,
       author: noteData.user?.nickname || "Unknown",
     };
+}
+
+interface XhsConsumer {
+  originVideoKey?: string;
+  origin_video_key?: string;
+}
+
+interface XhsStream {
+  masterUrl?: string;
+  backupUrls?: string[];
+  streamType?: number | string;
+}
+
+interface XhsVideo extends XhsConsumer {
+  consumer?: XhsConsumer;
+  mediaV2?: string | XhsMediaV2;
+  media?: { stream?: XhsStreams };
+  stream?: XhsStreams;
+}
+
+interface XhsMediaV2 {
+  consumer?: XhsConsumer;
+  video?: {
+    consumer?: XhsConsumer;
+    opaque1?: { hd_screencast_stream?: string; default_screencast_stream?: string };
+  };
+}
+
+type XhsStreams = Partial<Record<"h265" | "h264" | "av1", XhsStream[]>>;
+
+function xhsMediaUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^(?:https?:)?\/\//i.test(value)) return;
+  return parseMediaUrl(value, xhsMediaDomains)?.href;
+}
+
+function xhsOriginalUrl(consumer?: XhsConsumer) {
+  const key = consumer?.originVideoKey || consumer?.origin_video_key;
+  if (!key || typeof key !== "string") return;
+  const url = xhsMediaUrl(key);
+  if (url) return url;
+  if (/^\/?[\w-]+(?:\/[\w-]+)*(?:\.mp4)?$/i.test(key)) {
+    return `https://sns-video-bd.xhscdn.com/${key.replace(/^\//, "")}`;
+  }
+}
+
+function parseXhsMediaV2(value?: string | XhsMediaV2): XhsMediaV2 | undefined {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return;
+  }
+}
+
+function xhsStreamUrls(stream: XhsStream) {
+  const backups = Array.isArray(stream.backupUrls) ? stream.backupUrls : [];
+  return [stream.masterUrl, ...backups].map(xhsMediaUrl).filter((url) => url !== undefined);
+}
+
+async function isXhsVideoAvailable(url: string, signal: AbortSignal) {
+  try {
+    return await probeXhsVideo(url, signal);
+  } catch {
+    return false;
+  }
+}
+
+async function selectXiaohongshuVideo(video: XhsVideo | undefined, noWatermark: boolean) {
+  const streams = video?.media?.stream ?? video?.stream;
+  const webStreams = [streams?.h265, streams?.h264, streams?.av1]
+    .flatMap((group) => Array.isArray(group) ? group : []).filter(Boolean);
+  const webUrl = webStreams.flatMap(xhsStreamUrls)[0];
+  if (!noWatermark && webUrl) return { videoUrl: webUrl };
+
+  const mediaV2 = parseXhsMediaV2(video?.mediaV2);
+  const screencast = mediaV2?.video?.opaque1;
+  const preferredUrls = [
+    xhsOriginalUrl(video?.consumer),
+    xhsOriginalUrl(video),
+    xhsOriginalUrl(mediaV2?.video?.consumer),
+    xhsOriginalUrl(mediaV2?.consumer),
+    xhsMediaUrl(screencast?.hd_screencast_stream),
+    xhsMediaUrl(screencast?.default_screencast_stream),
+    ...webStreams
+      .filter((stream) => ["258", "301"].includes(String(stream.streamType)))
+      .flatMap(xhsStreamUrls),
+  ];
+  const signal = AbortSignal.timeout(6_500);
+  for (const url of new Set(preferredUrls)) {
+    if (signal.aborted) break;
+    if (url && await isXhsVideoAvailable(url, signal)) return { videoUrl: url };
+  }
+
+  return {
+    videoUrl: webUrl,
+    watermarkWarning: webUrl
+      ? "Chưa tìm được bản không watermark từ Xiaohongshu. Video này có thể có logo của nền tảng."
+      : undefined,
+  };
 }

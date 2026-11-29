@@ -1,5 +1,5 @@
 import archiver from "archiver";
-import axios from "axios";
+import { downloadMediaFile, MediaDownloadError, parseMediaUrl, reserveMediaJob } from "../services/media-download.service.js";
 import { Router } from "express";
 import ffmpegStatic from "ffmpeg-static";
 import ffmpeg from "fluent-ffmpeg";
@@ -15,46 +15,43 @@ if (ffmpegStatic) {
   ffmpeg.setFfmpegPath(ffmpegStatic as unknown as string);
 }
 
+function mp4Input(file: string) {
+  return ffmpeg(file, { cwd: path.dirname(file), timeout: 300 })
+    .inputFormat("mov")
+    .inputOptions("-protocol_whitelist file");
+}
+
 router.post("/custom-watermark", async (req, res) => {
   const { url, type, text, image, filename } = req.body;
-  if (!url) return res.status(400).send("URL is required");
+  const source = parseMediaUrl(url);
+  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
 
   const jobId = uuidv4();
   const tmpDir = os.tmpdir();
   const inputVideo = path.join(tmpDir, `${jobId}_input.mp4`);
   const outputVideo = path.join(tmpDir, `${jobId}_output.mp4`);
   const watermarkImgPath = path.join(tmpDir, `${jobId}_watermark.png`);
+  const watermarkTextPath = path.join(tmpDir, `${jobId}_watermark.txt`);
 
+  let release: (() => void) | undefined;
   try {
-    // 1. Download video
-    const response = await axios({
-      method: "GET",
-      url: url,
-      responseType: "stream",
-      headers: { "User-Agent": "Mozilla/5.0" },
-    });
-
-    const writer = fs.createWriteStream(inputVideo);
-    response.data.pipe(writer);
-    await new Promise((resolve, reject) => {
-      writer.on("finish", () => resolve(null));
-      writer.on("error", reject);
-    });
+    release = reserveMediaJob();
+    await downloadMediaFile(source.href, inputVideo, { response: res });
 
     // 2. Apply watermark
     await new Promise((resolve, reject) => {
-      let command = ffmpeg(inputVideo);
+      let command = mp4Input(inputVideo);
 
       if (type === "text" && text) {
-        const escapedText = text.replace(/'/g, "'\\\\''");
+        fs.writeFileSync(watermarkTextPath, text);
         command = command.videoFilters(
-          `drawtext=text='${escapedText}':x=(w-text_w)/2:y=h-text_h-20:fontsize=24:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=5`,
+          `drawtext=textfile=${path.basename(watermarkTextPath)}:expansion=none:x=(w-text_w)/2:y=h-text_h-20:fontsize=24:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=5`,
         );
       } else if (type === "image" && image) {
         const base64Data = image.replace(/^data:image\/\w+;base64,/, "");
         fs.writeFileSync(watermarkImgPath, base64Data, "base64");
 
-        command = command.input(watermarkImgPath).complexFilter([
+        command = command.input(watermarkImgPath).inputFormat("image2pipe").inputOptions("-protocol_whitelist file").complexFilter([
           {
             filter: "scale",
             options: "100:-1",
@@ -80,14 +77,17 @@ router.post("/custom-watermark", async (req, res) => {
     });
 
     res.download(outputVideo, filename || `watermarked_${jobId}.mp4`);
-  } catch (error: any) {
+  } catch (error) {
+    if (res.destroyed) return;
+    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
     console.error("Custom watermark error:", error);
     if (!res.headersSent) {
-      res.status(500).send(error.message || "Failed to apply watermark");
+      res.status(500).send((error instanceof Error ? error.message : undefined) || "Failed to apply watermark");
     }
   } finally {
+    release?.();
     setTimeout(() => {
-      [inputVideo, outputVideo, watermarkImgPath].forEach((f) => {
+      [inputVideo, outputVideo, watermarkImgPath, watermarkTextPath].forEach((f) => {
         if (fs.existsSync(f)) fs.unlinkSync(f);
       });
     }, 5000);
@@ -96,44 +96,30 @@ router.post("/custom-watermark", async (req, res) => {
 
 // Auto-cut video endpoint
 router.get("/auto-cut", async (req, res) => {
-  const { url, threshold = 0.3 } = req.query;
-  if (!url || typeof url !== "string")
-    return res.status(400).send("URL is required");
-
-  let targetUrl = url;
-  if (targetUrl.startsWith("//")) targetUrl = "https:" + targetUrl;
-  else if (targetUrl.startsWith("/"))
-    targetUrl = "https://www.tikwm.com" + targetUrl;
+  const { url, threshold = "0.3" } = req.query;
+  const source = parseMediaUrl(url);
+  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
+  const sceneThreshold = typeof threshold === "string" && threshold.trim() ? Number(threshold) : NaN;
+  if (!Number.isFinite(sceneThreshold) || sceneThreshold < 0 || sceneThreshold > 1) {
+    return res.status(400).send("Ngưỡng phát hiện cảnh phải nằm trong khoảng 0 đến 1.");
+  }
 
   const jobId = uuidv4();
   const tmpDir = os.tmpdir();
   const inputPath = path.join(tmpDir, `${jobId}_input.mp4`);
   const outputPattern = path.join(tmpDir, `${jobId}_out_%03d.mp4`);
 
+  let release: (() => void) | undefined;
   try {
-    const response = await axios({
-      method: "GET",
-      url: targetUrl,
-      responseType: "stream",
-      headers: {
-        "User-Agent": "Mozilla/5.0",
-        Referer: "https://www.xiaohongshu.com/",
-      },
-    });
-
-    const writer = fs.createWriteStream(inputPath);
-    response.data.pipe(writer);
-    await new Promise((resolve, reject) => {
-      writer.on("finish", () => resolve(null));
-      writer.on("error", reject);
-    });
+    release = reserveMediaJob();
+    await downloadMediaFile(source.href, inputPath, { response: res });
 
     const timestamps: number[] = [];
     await new Promise((resolve, reject) => {
-      ffmpeg(inputPath)
+      mp4Input(inputPath)
         .outputOptions([
           "-filter:v",
-          `select='gt(scene,${threshold})',showinfo`,
+          `select='gt(scene,${sceneThreshold})',showinfo`,
           "-f",
           "null",
         ])
@@ -146,13 +132,13 @@ router.get("/auto-cut", async (req, res) => {
         })
         .on("error", reject)
         .on("end", resolve)
-        .output("/dev/null")
+        .output("-")
         .run();
     });
 
     const times = timestamps.join(",");
     await new Promise((resolve, reject) => {
-      let command = ffmpeg(inputPath);
+      let command = mp4Input(inputPath);
       if (times.length > 0) {
         command = command.outputOptions([
           "-f",
@@ -194,9 +180,12 @@ router.get("/auto-cut", async (req, res) => {
 
     await archive.finalize();
   } catch (error) {
+    if (res.destroyed) return;
+    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
     console.error("Auto-cut error:", error);
     if (!res.headersSent) res.status(500).send("Failed to process video");
   } finally {
+    release?.();
     setTimeout(() => {
       try {
         // Quét và xóa toàn bộ file rác (input, các mảnh video cut) chứa jobId
@@ -215,41 +204,22 @@ router.get("/auto-cut", async (req, res) => {
 // Trim video endpoint
 router.get("/trim", async (req, res) => {
   const { url, start, end } = req.query;
-  if (!url || typeof url !== "string")
-    return res.status(400).send("URL is required");
-
-  let targetUrl = url;
-  if (targetUrl.startsWith("//")) targetUrl = "https:" + targetUrl;
-  else if (targetUrl.startsWith("/"))
-    targetUrl = "https://www.tikwm.com" + targetUrl;
+  const source = parseMediaUrl(url);
+  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
 
   const jobId = uuidv4();
   const tmpDir = os.tmpdir();
   const inputPath = path.join(tmpDir, `${jobId}_input.mp4`);
   const outputPath = path.join(tmpDir, `${jobId}_output.mp4`);
 
+  let release: (() => void) | undefined;
   try {
-    // 1. Tải video về
-    const response = await axios({
-      method: "GET",
-      url: targetUrl,
-      responseType: "stream",
-      headers: {
-        "User-Agent": "Mozilla/5.0",
-        Referer: "https://www.xiaohongshu.com/",
-      },
-    });
-
-    const writer = fs.createWriteStream(inputPath);
-    response.data.pipe(writer);
-    await new Promise<void>((resolve, reject) => {
-      writer.on("finish", resolve);
-      writer.on("error", reject);
-    });
+    release = reserveMediaJob();
+    await downloadMediaFile(source.href, inputPath, { response: res });
 
     // 2. Cắt video bằng FFMPEG
     await new Promise((resolve, reject) => {
-      let command = ffmpeg(inputPath);
+      let command = mp4Input(inputPath);
       if (start) command = command.setStartTime(parseFloat(start as string));
       if (end && start)
         command = command.setDuration(
@@ -267,9 +237,12 @@ router.get("/trim", async (req, res) => {
     // 3. Gửi file cho người dùng
     res.download(outputPath, `trimmed_${jobId}.mp4`);
   } catch (error) {
+    if (res.destroyed) return;
+    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
     console.error("Trim error:", error);
     if (!res.headersSent) res.status(500).send("Failed to trim video");
   } finally {
+    release?.();
     // DỌN DẸP: Luôn chạy phần này để xóa file rác
     setTimeout(() => {
       // Dùng setTimeout 1 chút để đảm bảo res.download đã bắt đầu đọc file
@@ -282,39 +255,21 @@ router.get("/trim", async (req, res) => {
 // Extract audio endpoint
 router.get("/extract-audio", async (req, res) => {
   const { url } = req.query;
-  if (!url || typeof url !== "string")
-    return res.status(400).send("URL is required");
-
-  let targetUrl = url;
-  if (targetUrl.startsWith("//")) targetUrl = "https:" + targetUrl;
-  else if (targetUrl.startsWith("/"))
-    targetUrl = "https://www.tikwm.com" + targetUrl;
+  const source = parseMediaUrl(url);
+  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
 
   const jobId = uuidv4();
   const tmpDir = os.tmpdir();
   const inputPath = path.join(tmpDir, `${jobId}_input.mp4`);
   const outputPath = path.join(tmpDir, `${jobId}_audio.mp3`);
 
+  let release: (() => void) | undefined;
   try {
-    const response = await axios({
-      method: "GET",
-      url: targetUrl,
-      responseType: "stream",
-      headers: {
-        "User-Agent": "Mozilla/5.0",
-        Referer: "https://www.xiaohongshu.com/",
-      },
-    });
-
-    const writer = fs.createWriteStream(inputPath);
-    response.data.pipe(writer);
-    await new Promise((resolve, reject) => {
-      writer.on("finish", () => resolve(null));
-      writer.on("error", reject);
-    });
+    release = reserveMediaJob();
+    await downloadMediaFile(source.href, inputPath, { response: res });
 
     await new Promise((resolve, reject) => {
-      ffmpeg(inputPath)
+      mp4Input(inputPath)
         .noVideo()
         .audioCodec("libmp3lame")
         .output(outputPath)
@@ -326,9 +281,12 @@ router.get("/extract-audio", async (req, res) => {
     // Thay vì truyền callback xóa file, ta chỉ gọi download
     res.download(outputPath, `audio_${jobId}.mp3`);
   } catch (error) {
+    if (res.destroyed) return;
+    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
     console.error("Extract audio error:", error);
     if (!res.headersSent) res.status(500).send("Failed to extract audio");
   } finally {
+    release?.();
     // Luôn dọn dẹp ở đây, chờ 5 giây để res.download có thời gian đọc file
     setTimeout(() => {
       if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
@@ -340,15 +298,10 @@ router.get("/extract-audio", async (req, res) => {
 // Burn subtitles endpoint
 router.get("/burn-subtitles", async (req, res) => {
   const { url, ass } = req.query;
-  if (!url || typeof url !== "string")
-    return res.status(400).send("URL is required");
+  const source = parseMediaUrl(url);
+  if (!source) return res.status(400).send("Địa chỉ nguồn media không được hỗ trợ.");
   if (!ass || typeof ass !== "string")
     return res.status(400).send("ASS content is required");
-
-  let targetUrl = url;
-  if (targetUrl.startsWith("//")) targetUrl = "https:" + targetUrl;
-  else if (targetUrl.startsWith("/"))
-    targetUrl = "https://www.tikwm.com" + targetUrl;
 
   const jobId = uuidv4();
   const tmpDir = os.tmpdir();
@@ -356,36 +309,18 @@ router.get("/burn-subtitles", async (req, res) => {
   const subtitleFile = path.join(tmpDir, `${jobId}_subs.ass`);
   const outputVideo = path.join(tmpDir, `${jobId}_output.mp4`);
 
+  let release: (() => void) | undefined;
   try {
-    // 1. Download video
-    const response = await axios({
-      method: "GET",
-      url: targetUrl,
-      responseType: "stream",
-      headers: {
-        "User-Agent": "Mozilla/5.0",
-        Referer: "https://www.xiaohongshu.com/",
-      },
-    });
-
-    const writer = fs.createWriteStream(inputVideo);
-    response.data.pipe(writer);
-    await new Promise((resolve, reject) => {
-      writer.on("finish", () => resolve(null));
-      writer.on("error", reject);
-    });
+    release = reserveMediaJob();
+    await downloadMediaFile(source.href, inputVideo, { response: res });
 
     // 2. Write ASS file
     fs.writeFileSync(subtitleFile, ass);
 
     // 3. Burn subtitles into video
-    const escapedAssPath = subtitleFile
-      .replace(/\\/g, "/")
-      .replace(/:/g, "\\\\:");
-
     await new Promise((resolve, reject) => {
-      ffmpeg(inputVideo)
-        .outputOptions(["-vf", `subtitles=${escapedAssPath}`, "-c:a", "copy"])
+      mp4Input(inputVideo)
+        .outputOptions(["-vf", `ass=${path.basename(subtitleFile)}`, "-c:a", "copy"])
         .output(outputVideo)
         .on("error", reject)
         .on("end", () => resolve(null))
@@ -393,12 +328,15 @@ router.get("/burn-subtitles", async (req, res) => {
     });
 
     res.download(outputVideo, `subtitled_${jobId}.mp4`);
-  } catch (error: any) {
+  } catch (error) {
+    if (res.destroyed) return;
+    if (error instanceof MediaDownloadError) return res.status(error.status).send(error.message);
     console.error("Burn subtitles error:", error);
     if (!res.headersSent) {
-      res.status(500).send(error.message || "Failed to burn subtitles");
+      res.status(500).send((error instanceof Error ? error.message : undefined) || "Failed to burn subtitles");
     }
   } finally {
+    release?.();
     setTimeout(() => {
       [inputVideo, subtitleFile, outputVideo].forEach((f) => {
         if (fs.existsSync(f)) fs.unlinkSync(f);

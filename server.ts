@@ -9,6 +9,7 @@ import downloadRoutes from "./routes/download.routes.js";
 import ttsRoutes from "./routes/tts.routes.js";
 import editRoutes from "./routes/edit.routes.js";
 import quotaRoutes from "./routes/quota.routes.js";
+import dubbingRoutes from "./routes/dubbing.routes.js";
 
 // Load environment variables
 dotenv.config();
@@ -53,6 +54,8 @@ async function startServer() {
   app.use("/api/edit", editRoutes);
 
   app.use("/api/quota", quotaRoutes);
+
+  app.use("/api/dubbing", dubbingRoutes);
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
